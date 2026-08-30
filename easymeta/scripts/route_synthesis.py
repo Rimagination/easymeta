@@ -2,14 +2,14 @@
 """Deterministically route an evidence-synthesis plan from strict JSON input.
 
 Usage:
-    python route_synthesis.py [INPUT.json|-] [--output FILE]
-        [--overwrite yes|no] [--pretty]
+    python route_synthesis.py [INPUT.json|-] [--reference-receipt FILE]
+        [--output FILE] [--overwrite yes|no] [--pretty]
 
-If INPUT is omitted or is ``-``, JSON is read from standard input. Successful
-output contains exactly ``route``, ``runner_allowed``, ``stop_reason``, and
-``required_handoff``. It is written to stdout by default, or atomically as
-UTF-8 when ``--output`` is supplied. Validation failures are emitted as JSON
-on stderr.
+If INPUT is omitted or is ``-``, JSON is read from standard input. The output
+includes the synthesis decision, deterministic reference requirements, a
+canonical plan hash, and the P0-6 reference-gate result. ``runner_allowed`` is
+false until a receipt bound to the same plan passes. Output is written to
+stdout by default, or atomically as UTF-8 when ``--output`` is supplied.
 
 Exit codes:
     0: a route was produced
@@ -25,14 +25,22 @@ import os
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from reference_gate import (
+    build_gate_result,
+    load_json_file,
+    load_reference_routes,
+    resolve_requirements,
+)
 
 
 EXIT_OK = 0
 EXIT_INVALID_INPUT = 1
 EXIT_INPUT_ERROR = 2
-SCHEMA_VERSION = "1.2"
+SCHEMA_VERSION = "1.4"
 
 ROUTES = {
     "aggregate_effect_meta",
@@ -62,13 +70,26 @@ SPECIALIST_HANDOFFS = {
     "latent_class_analysis": "latent_class_model_specialist",
 }
 
-ROOT_FIELDS = {"schema_version", "pooling", "data", "specialist_triggers"}
+ROOT_FIELDS = {"schema_version", "task", "pooling", "data", "specialist_triggers"}
+TASK_FIELDS = {
+    "product_type",
+    "domain",
+    "stage",
+    "as_of_date",
+    "decision_points",
+    "audit_targets",
+    "conversion_family",
+    "topic_tags",
+    "appraisal_tools",
+    "certainty_frameworks",
+}
 POOLING_FIELDS = {"eligible", "ineligibility_reason"}
 DATA_FIELDS = {
     "level",
     "effect_structure",
     "dependence_topology",
     "dependency_sources",
+    "independent_cluster_count",
     "sampling_covariance_status",
     "sampling_v_path",
     "ecology_contract_path",
@@ -103,6 +124,72 @@ ECOLOGY_CONTRACT_TRIGGERS = {
     "ecosystem_multifunctionality",
     "derived_recovery_stability",
 }
+PRODUCT_TYPES = {
+    "protocol",
+    "systematic_review",
+    "systematic_map",
+    "scoping_review",
+    "rapid_review",
+    "umbrella_review",
+    "quantitative_reanalysis",
+    "audit",
+    "manuscript_report",
+}
+DOMAINS = {
+    "medical",
+    "public_health",
+    "ecology",
+    "evolution",
+    "conservation",
+    "environmental_science",
+    "general_science",
+}
+STAGES = {
+    "planning",
+    "search",
+    "screening",
+    "extraction",
+    "appraisal",
+    "analysis",
+    "interpretation",
+    "reporting",
+    "audit",
+}
+DECISION_POINTS = {
+    "evidence_synthesis_conduct",
+    "question_protocol",
+    "search_selection",
+    "study_report_linkage",
+    "extraction",
+    "effect_size",
+    "effect_conversion",
+    "dependence",
+    "synthesis_model",
+    "few_studies",
+    "small_study_effects",
+    "risk_of_bias",
+    "certainty",
+    "reporting",
+    "r_implementation",
+    "lineage",
+    "source_governance",
+    "ai_assistance",
+    "benchmark_audit",
+    "source_reproduction",
+    "review_update",
+    "method_claim_audit",
+}
+AUDIT_TARGETS = {"conduct", "reporting", "effect_model", "software", "appraisal", "citation"}
+CONVERSION_FAMILIES = {
+    "unit_conversion",
+    "ratio_log_transform",
+    "correlation_bridge",
+    "response_ratio_to_smd",
+    "other",
+}
+TOPIC_TAGS = {"plant_ecology", "biodiversity", "community_ecology", "restoration"}
+APPRAISAL_TOOLS = {"rob2", "robins_i", "robins_e", "quadas3", "jbi", "feat", "ceesat", "mates"}
+CERTAINTY_FRAMEWORKS = {"grade", "cee_confidence"}
 
 
 class DuplicateKeyError(ValueError):
@@ -138,6 +225,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--pretty",
         action="store_true",
         help="Indent output JSON; key ordering remains deterministic",
+    )
+    skill_root = Path(__file__).resolve().parent.parent
+    parser.add_argument(
+        "--reference-receipt",
+        type=Path,
+        help="P0-6 receipt to validate before allowing an executable route",
+    )
+    parser.add_argument(
+        "--reference-routes",
+        type=Path,
+        default=skill_root / "assets" / "reference_routes.json",
+        help="machine-readable reference-route registry",
     )
     parser.add_argument(
         "--output",
@@ -239,6 +338,9 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
             )
         )
 
+    task = add_shape_issues(
+        root.get("task"), path="task", required_fields=TASK_FIELDS, issues=issues
+    )
     pooling = add_shape_issues(
         root.get("pooling"),
         path="pooling",
@@ -254,6 +356,104 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
         required_fields=set(SPECIALIST_HANDOFFS),
         issues=issues,
     )
+
+    task_values: dict[str, Any] = {}
+    if task is not None:
+        scalar_fields = {
+            "product_type": PRODUCT_TYPES,
+            "domain": DOMAINS,
+            "stage": STAGES,
+        }
+        for field, supported in scalar_fields.items():
+            value = task.get(field)
+            if not isinstance(value, str) or value not in supported:
+                issues.append(
+                    Issue(
+                        "unsupported_value",
+                        f"task.{field}",
+                        "must be one of: " + ", ".join(sorted(supported)),
+                    )
+                )
+            else:
+                task_values[field] = value
+
+        raw_as_of = task.get("as_of_date")
+        if raw_as_of is not None:
+            if not isinstance(raw_as_of, str):
+                issues.append(Issue("wrong_type", "task.as_of_date", "must be an ISO date or null"))
+            else:
+                try:
+                    date.fromisoformat(raw_as_of)
+                except ValueError:
+                    issues.append(Issue("invalid_date", "task.as_of_date", "must be YYYY-MM-DD or null"))
+                else:
+                    task_values["as_of_date"] = raw_as_of
+        else:
+            task_values["as_of_date"] = None
+
+        raw_conversion_family = task.get("conversion_family")
+        if raw_conversion_family is not None and (
+            not isinstance(raw_conversion_family, str)
+            or raw_conversion_family not in CONVERSION_FAMILIES
+        ):
+            issues.append(
+                Issue(
+                    "unsupported_value",
+                    "task.conversion_family",
+                    "must be null or one of: " + ", ".join(sorted(CONVERSION_FAMILIES)),
+                )
+            )
+        else:
+            task_values["conversion_family"] = raw_conversion_family
+
+        list_fields = {
+            "decision_points": (DECISION_POINTS, False),
+            "audit_targets": (AUDIT_TARGETS, True),
+            "topic_tags": (TOPIC_TAGS, True),
+            "appraisal_tools": (APPRAISAL_TOOLS, True),
+            "certainty_frameworks": (CERTAINTY_FRAMEWORKS, True),
+        }
+        for field, (supported, allow_empty) in list_fields.items():
+            value = task.get(field)
+            if not isinstance(value, list):
+                issues.append(Issue("wrong_type", f"task.{field}", "must be an array of supported strings"))
+                continue
+            if not allow_empty and not value:
+                issues.append(Issue("missing_value", f"task.{field}", "must contain at least one decision point"))
+            if any(not isinstance(item, str) or item not in supported for item in value):
+                issues.append(
+                    Issue(
+                        "unsupported_value",
+                        f"task.{field}",
+                        "values must be unique members of: " + ", ".join(sorted(supported)),
+                    )
+                )
+            elif len(value) != len(set(value)):
+                issues.append(Issue("duplicate_value", f"task.{field}", "must not contain duplicate values"))
+            else:
+                task_values[field] = list(value)
+
+        decisions = task_values.get("decision_points", [])
+        audit_targets = task_values.get("audit_targets", [])
+        conversion_family = task_values.get("conversion_family")
+        appraisal_tools = task_values.get("appraisal_tools", [])
+        certainty_frameworks = task_values.get("certainty_frameworks", [])
+        if "risk_of_bias" in decisions and not appraisal_tools:
+            issues.append(Issue("missing_value", "task.appraisal_tools", "must declare at least one tool for a risk-of-bias decision"))
+        if "risk_of_bias" not in decisions and appraisal_tools:
+            issues.append(Issue("contradiction", "task.appraisal_tools", "must be empty unless risk_of_bias is a requested decision point"))
+        if "certainty" in decisions and not certainty_frameworks:
+            issues.append(Issue("missing_value", "task.certainty_frameworks", "must declare at least one framework for a certainty decision"))
+        if "certainty" not in decisions and certainty_frameworks:
+            issues.append(Issue("contradiction", "task.certainty_frameworks", "must be empty unless certainty is a requested decision point"))
+        if (task_values.get("stage") == "audit" or "method_claim_audit" in decisions) and not audit_targets:
+            issues.append(Issue("missing_value", "task.audit_targets", "must declare at least one audit target for audit work"))
+        if task_values.get("stage") != "audit" and "method_claim_audit" not in decisions and audit_targets:
+            issues.append(Issue("contradiction", "task.audit_targets", "must be empty unless stage is audit or method_claim_audit is requested"))
+        if "effect_conversion" in decisions and conversion_family is None:
+            issues.append(Issue("missing_value", "task.conversion_family", "must declare the proposed conversion family"))
+        if "effect_conversion" not in decisions and conversion_family is not None:
+            issues.append(Issue("contradiction", "task.conversion_family", "must be null unless effect_conversion is requested"))
 
     eligible: bool | None = None
     reason: str | None = None
@@ -306,6 +506,7 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
     effect_structure: str | None = None
     dependence_topology: str | None = None
     dependency_sources: list[str] = []
+    independent_cluster_count: int | None = None
     covariance_status: str | None = None
     sampling_v_path: str | None = None
     ecology_contract_path: str | None = None
@@ -383,6 +584,20 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
                 )
             else:
                 dependency_sources = list(raw_sources)
+
+        raw_cluster_count = data.get("independent_cluster_count")
+        if raw_cluster_count is not None and (
+            type(raw_cluster_count) is not int or raw_cluster_count < 1
+        ):
+            issues.append(
+                Issue(
+                    "unsupported_value",
+                    "data.independent_cluster_count",
+                    "must be a positive integer or null",
+                )
+            )
+        elif isinstance(raw_cluster_count, int):
+            independent_cluster_count = raw_cluster_count
 
         raw_covariance_status = data.get("sampling_covariance_status")
         if (
@@ -507,6 +722,29 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
                 )
             )
 
+    analysis_decisions = {
+        "effect_size",
+        "effect_conversion",
+        "dependence",
+        "synthesis_model",
+        "few_studies",
+        "small_study_effects",
+        "r_implementation",
+    }
+    if (
+        level == "aggregate"
+        and task_values.get("stage") in {"analysis", "interpretation", "reporting", "audit"}
+        and analysis_decisions.intersection(task_values.get("decision_points", []))
+        and independent_cluster_count is None
+    ):
+        issues.append(
+            Issue(
+                "missing_value",
+                "data.independent_cluster_count",
+                "is required for aggregate analysis decisions and must count independent sampling clusters, not effect rows",
+            )
+        )
+
     trigger_values: dict[str, bool] = {}
     if triggers is not None:
         for name in SPECIALIST_HANDOFFS:
@@ -521,6 +759,57 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
                 )
             else:
                 trigger_values[name] = value
+
+    task_domain = task_values.get("domain")
+    topic_tags = task_values.get("topic_tags", [])
+    health_domains = {"medical", "public_health"}
+    ecology_domains = {"ecology", "evolution", "conservation", "environmental_science"}
+    active_medical = sorted(
+        name for name in ("diagnostic", "dose_response", "network")
+        if trigger_values.get(name) is True
+    )
+    if active_medical and task_domain not in health_domains:
+        issues.append(
+            Issue(
+                "contradiction",
+                "task.domain",
+                "must be medical or public_health for specialist trigger(s): "
+                + ", ".join(active_medical),
+            )
+        )
+    active_ecology = sorted(
+        name for name in ECOLOGY_CONTRACT_TRIGGERS
+        if trigger_values.get(name) is True
+    )
+    if active_ecology and task_domain not in ecology_domains:
+        issues.append(
+            Issue(
+                "contradiction",
+                "task.domain",
+                "must be an ecology/environment domain for specialist trigger(s): "
+                + ", ".join(active_ecology),
+            )
+        )
+    if topic_tags and task_domain not in ecology_domains:
+        issues.append(
+            Issue(
+                "contradiction",
+                "task.topic_tags",
+                "plant, biodiversity, community, and restoration tags require an ecology/environment domain",
+            )
+        )
+    if (
+        trigger_values.get("diagnostic") is True
+        and "risk_of_bias" in task_values.get("decision_points", [])
+        and "quadas3" not in task_values.get("appraisal_tools", [])
+    ):
+        issues.append(
+            Issue(
+                "contradiction",
+                "task.appraisal_tools",
+                "diagnostic risk-of-bias appraisal must include quadas3",
+            )
+        )
 
     level_trigger_pairs = {
         "ipd": "ipd",
@@ -544,6 +833,9 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
         for name in ECOLOGY_CONTRACT_TRIGGERS
         if trigger_values.get(name) is True
     )
+    if task_domain in ecology_domains and trigger_values.get("one_stage_longitudinal") is True:
+        ecology_triggers_active.append("one_stage_longitudinal")
+        ecology_triggers_active.sort()
     if ecology_triggers_active and ecology_contract_path is None:
         issues.append(
             Issue(
@@ -573,12 +865,14 @@ def validate_input(payload: Any) -> tuple[Mapping[str, Any] | None, list[Issue]]
     assert covariance_status is not None
     assert len(trigger_values) == len(SPECIALIST_HANDOFFS)
     return {
+        "task": task_values,
         "eligible": eligible,
         "reason": reason,
         "level": level,
         "effect_structure": effect_structure,
         "dependence_topology": dependence_topology,
         "dependency_sources": dependency_sources,
+        "independent_cluster_count": independent_cluster_count,
         "covariance_status": covariance_status,
         "sampling_v_path": sampling_v_path,
         "ecology_contract_path": ecology_contract_path,
@@ -795,7 +1089,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_INVALID_INPUT
 
     assert validated is not None
+    try:
+        registry = load_reference_routes(args.reference_routes)
+        receipt = load_json_file(args.reference_receipt) if args.reference_receipt else None
+    except RuntimeError as exc:
+        emit_json(
+            {"error": "reference_gate_input_error", "message": str(exc)},
+            pretty=args.pretty,
+            stream=sys.stderr,
+        )
+        return EXIT_INPUT_ERROR
+
     result = route(validated)
+    provisional_allowed = result["runner_allowed"]
+    requirements = resolve_requirements(payload, registry)
+    gate = build_gate_result(
+        receipt,
+        plan=payload,
+        requirements=requirements,
+        registry=registry,
+        skill_root=Path(__file__).resolve().parent.parent,
+    )
+    result["provisional_runner_allowed"] = provisional_allowed
+    result.update(requirements)
+    result["reference_gate"] = {
+        **gate,
+        "decision_points": validated["task"]["decision_points"],
+    }
+    if gate["status"] != "passed":
+        result["runner_allowed"] = False
+        if provisional_allowed:
+            result["stop_reason"] = "Reference gate blocked execution: " + "; ".join(
+                issue["message"] for issue in gate["issues"]
+            )
     if output_path is None:
         emit_json(result, pretty=args.pretty, stream=sys.stdout)
     else:

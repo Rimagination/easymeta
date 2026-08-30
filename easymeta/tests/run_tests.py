@@ -161,6 +161,8 @@ def runner_base(effects: Path, output_dir: Path, model: str, scale: str) -> list
     return [
         R_SCRIPT,
         SCRIPTS / "run_meta_analysis.R",
+        "--route-contract",
+        FIXTURES / "passed_reference_route.json",
         "--input",
         effects,
         "--output-dir",
@@ -185,11 +187,13 @@ def test_r_packages() -> None:
             "-e",
             "stopifnot(requireNamespace('metafor', quietly=TRUE)); "
             "stopifnot(requireNamespace('clubSandwich', quietly=TRUE)); "
-            "cat(as.character(packageVersion('metafor')), as.character(packageVersion('clubSandwich')), sep='|')",
+            "stopifnot(requireNamespace('jsonlite', quietly=TRUE)); "
+            "cat(as.character(packageVersion('metafor')), as.character(packageVersion('clubSandwich')), "
+            "as.character(packageVersion('jsonlite')), sep='|')",
         ]
     )
-    if "|" not in result.stdout:
-        raise TestFailure("R package version probe did not return both versions")
+    if result.stdout.count("|") != 2:
+        raise TestFailure("R package version probe did not return all three versions")
 
 
 def test_two_stage_and_models(work: Path) -> None:
@@ -207,11 +211,34 @@ def test_two_stage_and_models(work: Path) -> None:
     for row in effect_rows:
         assert_close(float(row["sei"]) ** 2, float(row["vi"]), f"vi/sei contract {row['effect_id']}")
 
+    missing_route = runner_base(effects, work / "reject_missing_route", "common", "log")
+    route_index = missing_route.index("--route-contract")
+    del missing_route[route_index : route_index + 2]
+    run(missing_route + ["--prediction", "no", "--overwrite", "yes"], expected=2)
+
+    pending_route = json.loads((FIXTURES / "passed_reference_route.json").read_text(encoding="utf-8"))
+    pending_route["runner_allowed"] = False
+    pending_route["reference_gate"]["status"] = "pending"
+    pending_route["reference_gate"]["issues"] = [{
+        "code": "missing_reference_receipt",
+        "field": "reference_receipt",
+        "message": "test pending gate",
+    }]
+    pending_path = work / "pending-reference-route.json"
+    pending_path.write_text(json.dumps(pending_route), encoding="utf-8")
+    pending_command = runner_base(effects, work / "reject_pending_route", "common", "log")
+    pending_command[pending_command.index("--route-contract") + 1] = pending_path
+    run(pending_command + ["--prediction", "no", "--overwrite", "yes"], expected=2)
+
     common_dir = work / "common"
     run(runner_base(effects, common_dir, "common", "log") + ["--prediction", "no", "--overwrite", "yes"])
     common = read_csv(common_dir / "coefficients.csv")[0]
     assert_close(common["estimate"], GOLDEN["common_rr"]["estimate"], "common RR estimate")
     assert_close(common["display_estimate"], GOLDEN["common_rr"]["display_estimate"], "common RR display")
+    common_manifest = (common_dir / "analysis_manifest.txt").read_text(encoding="utf-8")
+    for token in ("reference_gate_status=passed", "route_plan_sha256=" + "a" * 64):
+        if token not in common_manifest:
+            raise TestFailure(f"ordinary runner manifest omitted route-gate provenance: {token}")
 
     random_dir = work / "random"
     run(
@@ -484,28 +511,190 @@ def test_logit_scale(work: Path) -> None:
 
 
 def route_payload() -> dict[str, Any]:
-    return json.loads((SKILL_ROOT / "assets" / "synthesis_route_template.json").read_text(encoding="utf-8"))
+    payload = json.loads((SKILL_ROOT / "assets" / "synthesis_route_template.json").read_text(encoding="utf-8"))
+    payload["task"]["as_of_date"] = "2026-08-03"
+    payload["task"]["stage"] = "analysis"
+    payload["task"]["decision_points"] = ["effect_size", "synthesis_model", "r_implementation"]
+    payload["data"]["independent_cluster_count"] = 12
+    return payload
 
 
-def invoke_route(payload: Mapping[str, Any], *, expected: int = 0) -> dict[str, Any]:
-    result = run(
-        [PYTHON, SCRIPTS / "route_synthesis.py", "-"],
-        stdin=json.dumps(payload),
-        expected=expected,
-    )
+def make_reference_receipt(payload: Mapping[str, Any], pending: Mapping[str, Any]) -> dict[str, Any]:
+    rule_id = pending["matched_reference_rules"][0]
+    references = []
+    for relative in pending["required_references"]:
+        path = SKILL_ROOT / relative
+        heading = next(line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("#"))
+        references.append({
+            "path": relative,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "sections_used": [heading],
+            "decision_mapping": [{"decision_id": rule_id, "applied_rule": "test decision mapping"}],
+        })
+    sources = [{
+        "source_id": source_id,
+        "version_used": "test-version",
+        "accessed_at": payload["task"]["as_of_date"],
+        "checked_at_milestone": payload["task"]["stage"],
+        "adoption_decision": "adopted",
+        "change_summary": "test update check",
+    } for source_id in pending["required_source_ids"]]
+    return {
+        "schema_version": "1.0",
+        "plan_sha256": pending["reference_gate"]["plan_sha256"],
+        "task_stage": payload["task"]["stage"],
+        "attested_by": "test-runner",
+        "attested_at": payload["task"]["as_of_date"],
+        "reference_files": references,
+        "source_records": sources,
+    }
+
+
+def invoke_route(
+    payload: Mapping[str, Any], *, expected: int = 0, pass_reference_gate: bool = False
+) -> dict[str, Any]:
+    command: list[str | Path] = [PYTHON, SCRIPTS / "route_synthesis.py", "-"]
+    if pass_reference_gate and expected == 0:
+        pending = invoke_route(payload)
+        with tempfile.TemporaryDirectory(prefix="reference-receipt-") as temporary:
+            receipt_path = Path(temporary) / "receipt.json"
+            receipt_path.write_text(
+                json.dumps(make_reference_receipt(payload, pending)), encoding="utf-8"
+            )
+            command.extend(["--reference-receipt", receipt_path])
+            result = run(command, stdin=json.dumps(payload), expected=expected)
+    else:
+        result = run(command, stdin=json.dumps(payload), expected=expected)
     stream = result.stdout if expected == 0 else result.stderr
     return json.loads(stream)
 
 
 def test_router() -> None:
-    aggregate = invoke_route(route_payload())
-    if aggregate != {
-        "route": "aggregate_effect_meta",
-        "runner_allowed": True,
-        "stop_reason": None,
-        "required_handoff": [],
-    }:
-        raise TestFailure(f"unexpected aggregate route: {aggregate}")
+    payload = route_payload()
+    pending = invoke_route(payload)
+    if pending["runner_allowed"] or pending["provisional_runner_allowed"] is not True:
+        raise TestFailure("aggregate route bypassed the missing-reference-receipt gate")
+    if pending["reference_gate"]["status"] != "pending":
+        raise TestFailure(f"unexpected pending reference gate: {pending}")
+    expected_health_refs = {
+        "references/evidence-synthesis-core.md",
+        "references/medical-review.md",
+        "references/effect-size-and-models.md",
+        "references/r-metafor-workflows.md",
+    }
+    if set(pending["required_references"]) != expected_health_refs:
+        raise TestFailure(f"ordinary health task received the wrong reference set: {pending}")
+    aggregate = invoke_route(payload, pass_reference_gate=True)
+    if aggregate["route"] != "aggregate_effect_meta" or not aggregate["runner_allowed"]:
+        raise TestFailure(f"valid receipt did not release aggregate route: {aggregate}")
+    if aggregate["reference_gate"]["status"] != "passed" or aggregate["stop_reason"] is not None:
+        raise TestFailure(f"passed reference gate retained a stop condition: {aggregate}")
+
+    missing_cluster_count = route_payload()
+    missing_cluster_count["data"]["independent_cluster_count"] = None
+    invalid_count = invoke_route(missing_cluster_count, expected=1)
+    if not any(
+        issue.get("field") == "data.independent_cluster_count"
+        for issue in invalid_count.get("issues", [])
+    ):
+        raise TestFailure("aggregate analysis could omit the independent-cluster count")
+
+    sparse_payload = route_payload()
+    sparse_payload["data"]["independent_cluster_count"] = 4
+    sparse = invoke_route(sparse_payload)
+    if "decision.few_studies" not in sparse["matched_reference_rules"]:
+        raise TestFailure("four independent clusters did not trigger the few-study gate")
+    if "references/meta-analysis-decision-gates.md" not in sparse["required_references"]:
+        raise TestFailure("few-study gate omitted the decision-gates reference")
+    if "COCHRANE-HB-6.5" not in sparse["required_source_ids"]:
+        raise TestFailure("few-study gate omitted current Cochrane methods guidance")
+
+    small_study_payload = route_payload()
+    small_study_payload["task"]["decision_points"].append("small_study_effects")
+    small_study = invoke_route(small_study_payload)
+    if "COCHRANE-MISSING-13" not in small_study["required_source_ids"]:
+        raise TestFailure("small-study-effect analysis omitted Cochrane Chapter 13")
+
+    conversion_payload = route_payload()
+    conversion_payload["task"]["decision_points"] = ["effect_conversion"]
+    conversion_payload["task"]["conversion_family"] = "ratio_log_transform"
+    conversion = invoke_route(conversion_payload)
+    if "EFFECT-CONVERSION-2026" in conversion["required_source_ids"]:
+        raise TestFailure("ordinary medical conversion loaded an ecology response-ratio source")
+    if "METAFOR-DOCS" in conversion["required_source_ids"]:
+        raise TestFailure("conversion without R implementation loaded software documentation")
+
+    correlation_payload = route_payload()
+    correlation_payload["task"]["decision_points"] = ["effect_conversion"]
+    correlation_payload["task"]["conversion_family"] = "correlation_bridge"
+    correlation = invoke_route(correlation_payload)
+    if "decision.effect_conversion" not in correlation["matched_reference_rules"]:
+        raise TestFailure("correlation bridge did not activate the generic conversion decision gate")
+    if "EFFECT-CONVERSION-2026" in correlation["required_source_ids"]:
+        raise TestFailure("correlation bridge incorrectly loaded an ecology response-ratio conversion source")
+
+    ecology_conversion_payload = route_payload()
+    ecology_conversion_payload["task"]["domain"] = "ecology"
+    ecology_conversion_payload["task"]["decision_points"] = ["effect_conversion"]
+    ecology_conversion_payload["task"]["conversion_family"] = "response_ratio_to_smd"
+    ecology_conversion = invoke_route(ecology_conversion_payload)
+    if "EFFECT-CONVERSION-2026" not in ecology_conversion["required_source_ids"]:
+        raise TestFailure("ecology response-ratio conversion omitted its specific source")
+
+    update_payload = route_payload()
+    update_payload["task"]["decision_points"].append("review_update")
+    update = invoke_route(update_payload)
+    if "COCHRANE-UPDATE-6.5" not in update["required_source_ids"]:
+        raise TestFailure("review update did not route to Cochrane updating guidance")
+
+    ecology_update_payload = route_payload()
+    ecology_update_payload["task"]["domain"] = "ecology"
+    ecology_update_payload["task"]["decision_points"].append("review_update")
+    ecology_update = invoke_route(ecology_update_payload)
+    if not {"CEE-STD-5.1", "CEE-METHODS-5.1"}.issubset(ecology_update["required_source_ids"]):
+        raise TestFailure("ecology review update omitted CEE conduct sources")
+    if "COCHRANE-UPDATE-6.5" in ecology_update["required_source_ids"]:
+        raise TestFailure("ecology review update loaded health-only update guidance")
+
+    audit_payload = route_payload()
+    audit_payload["task"]["stage"] = "audit"
+    audit_payload["task"]["decision_points"] = ["method_claim_audit"]
+    audit_payload["task"]["audit_targets"] = ["effect_model", "software"]
+    audit = invoke_route(audit_payload)
+    if not {"INTRO-META-2E", "METAFOR-DOCS"}.issubset(audit["required_source_ids"]):
+        raise TestFailure("effect-model/software audit omitted method or software sources")
+    if "references/environmental-reporting.md" in audit["required_references"]:
+        raise TestFailure("effect-model/software audit loaded unrelated environmental reporting guidance")
+
+    empty_audit_targets = route_payload()
+    empty_audit_targets["task"]["stage"] = "audit"
+    empty_audit_targets["task"]["decision_points"] = ["method_claim_audit"]
+    invalid_audit = invoke_route(empty_audit_targets, expected=1)
+    if not any(issue.get("field") == "task.audit_targets" for issue in invalid_audit.get("issues", [])):
+        raise TestFailure("audit work could omit its audit target")
+
+    environment_reporting_audit = route_payload()
+    environment_reporting_audit["task"]["product_type"] = "audit"
+    environment_reporting_audit["task"]["domain"] = "environmental_science"
+    environment_reporting_audit["task"]["stage"] = "audit"
+    environment_reporting_audit["task"]["decision_points"] = ["method_claim_audit"]
+    environment_reporting_audit["task"]["audit_targets"] = ["reporting"]
+    environment_reporting_audit["data"]["independent_cluster_count"] = None
+    reporting_audit = invoke_route(environment_reporting_audit)
+    if "references/environmental-reporting.md" not in reporting_audit["required_references"]:
+        raise TestFailure("environment reporting audit omitted its reporting reference")
+    if not {"ROSES", "PRISMA-ECOEVO-1.0"}.issubset(reporting_audit["required_source_ids"]):
+        raise TestFailure("environment reporting audit omitted ROSES or PRISMA-EcoEvo")
+
+    appraisal_audit = route_payload()
+    appraisal_audit["task"]["product_type"] = "audit"
+    appraisal_audit["task"]["stage"] = "audit"
+    appraisal_audit["task"]["decision_points"] = ["method_claim_audit"]
+    appraisal_audit["task"]["audit_targets"] = ["appraisal"]
+    appraisal_audit["data"]["independent_cluster_count"] = None
+    appraisal = invoke_route(appraisal_audit)
+    if "QUALITY-SCORE-1999" not in appraisal["required_source_ids"]:
+        raise TestFailure("appraisal audit omitted the quality-score hazard source")
 
     dependent_payload = route_payload()
     dependent_payload["data"]["effect_structure"] = "dependent"
@@ -513,9 +702,44 @@ def test_router() -> None:
     dependent_payload["data"]["dependency_sources"] = ["shared_control"]
     dependent_payload["data"]["sampling_covariance_status"] = "derived_exact"
     dependent_payload["data"]["sampling_v_path"] = "derived/shared-control-V.csv"
-    dependent = invoke_route(dependent_payload)
+    dependent = invoke_route(dependent_payload, pass_reference_gate=True)
     if dependent["route"] != "dependent_effect_meta" or not dependent["runner_allowed"]:
         raise TestFailure("dependent aggregate data were not routed to dependent_effect_meta")
+    if "references/complex-design-effects.md" not in dependent["required_references"]:
+        raise TestFailure("shared-control dependence did not route to the complex-design reference")
+    if "references/specialist-medical-models.md" in dependent["required_references"]:
+        raise TestFailure("shared-control dependence loaded an unrelated specialist medical reference")
+    if "CLUBSANDWICH-DOCS" not in dependent["required_source_ids"]:
+        raise TestFailure("dependent R implementation omitted clubSandwich version guidance")
+
+    diagnostic_payload = route_payload()
+    diagnostic_payload["specialist_triggers"]["diagnostic"] = True
+    diagnostic = invoke_route(diagnostic_payload)
+    if not {
+        "references/medical-review.md",
+        "references/specialist-medical-models.md",
+        "references/bias-and-certainty.md",
+    }.issubset(diagnostic["required_references"]):
+        raise TestFailure("diagnostic route omitted its medical, model, or appraisal reference")
+    if not {"COCHRANE-DTA-HB-2.0", "QUADAS-3-LIVING"}.issubset(
+        diagnostic["required_source_ids"]
+    ):
+        raise TestFailure("diagnostic route omitted Cochrane DTA or QUADAS-3")
+    if "references/ecology-review.md" in diagnostic["required_references"]:
+        raise TestFailure("diagnostic route loaded an unrelated ecology reference")
+
+    second_order_health_payload = route_payload()
+    second_order_health_payload["task"]["product_type"] = "umbrella_review"
+    second_order_health_payload["data"]["level"] = "meta_level"
+    second_order_health_payload["data"]["independent_cluster_count"] = None
+    second_order_health_payload["specialist_triggers"]["second_order_meta"] = True
+    second_order_health = invoke_route(second_order_health_payload)
+    if second_order_health["required_handoff"] != ["second_order_evidence_synthesis_specialist"]:
+        raise TestFailure("medical second-order input was not routed to the specialist")
+    if "references/second-order-meta.md" not in second_order_health["required_references"]:
+        raise TestFailure("medical second-order route omitted its generic guidance")
+    if "references/plant-biodiversity-specialist-routes.md" in second_order_health["required_references"]:
+        raise TestFailure("medical second-order route loaded plant-biodiversity guidance")
 
     missing_v_payload = route_payload()
     missing_v_payload["data"]["effect_structure"] = "dependent"
@@ -554,6 +778,8 @@ def test_router() -> None:
     }
     for trigger, expected_handoff in ecology_handoffs.items():
         ecology_payload = route_payload()
+        ecology_payload["task"]["domain"] = "ecology"
+        ecology_payload["task"]["topic_tags"] = ["biodiversity"]
         ecology_payload["specialist_triggers"][trigger] = True
         if trigger in {
             "raw_community_matrix",
@@ -562,6 +788,7 @@ def test_router() -> None:
             "variability_effect",
             "factorial_interaction",
             "ecosystem_multifunctionality",
+            "one_stage_longitudinal",
             "derived_recovery_stability",
         }:
             ecology_payload["data"]["ecology_contract_path"] = "contracts/ecology-outcome.json"
@@ -572,6 +799,22 @@ def test_router() -> None:
         ecology_route = invoke_route(ecology_payload)
         if ecology_route["runner_allowed"] or ecology_route["required_handoff"] != [expected_handoff]:
             raise TestFailure(f"{trigger} was not hard-routed to {expected_handoff}")
+        if trigger == "raw_community_matrix":
+            if not {
+                "references/ecology-review.md",
+                "references/plant-biodiversity-specialist-routes.md",
+            }.issubset(ecology_route["required_references"]):
+                raise TestFailure("raw community data omitted ecology/biodiversity references")
+            if "references/medical-review.md" in ecology_route["required_references"]:
+                raise TestFailure("raw community data loaded an unrelated medical reference")
+            if "references/r-metafor-workflows.md" in ecology_route["required_references"]:
+                raise TestFailure("raw community data loaded the ordinary yi/vi R workflow before estimand generation")
+
+    medical_longitudinal = route_payload()
+    medical_longitudinal["specialist_triggers"]["one_stage_longitudinal"] = True
+    medical_longitudinal_route = invoke_route(medical_longitudinal)
+    if medical_longitudinal_route["required_handoff"] != ["one_stage_longitudinal_model_specialist"]:
+        raise TestFailure("medical longitudinal route was incorrectly made ecology-specific")
 
     raw_level_without_trigger = route_payload()
     raw_level_without_trigger["data"]["level"] = "raw_community_matrix"
@@ -844,7 +1087,7 @@ def main() -> int:
         test_router()
         test_plant_biodiversity_knowledge_assets()
         test_integrity_and_lineage(work)
-    print("PASS: P0-1 through P0-5 end-to-end golden and rejection tests")
+    print("PASS: P0-1 through P0-6 end-to-end golden and rejection tests")
     return 0
 
 
