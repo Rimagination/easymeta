@@ -13,6 +13,14 @@ EasyMeta 是一个面向医学、公共卫生、生态学、环境科学和生�
 
 项目强调“让 Meta 分析更易执行，但不降低方法标准”。每个关键判断都尽量保留来源、假设、版本、偏离和验证记录；同一研究内的多个效应、共享对照、重复时间点、空间或系统发育相关性不会被默认为相互独立。结果适合用于协议设计、数据提取、统计分析、方法审计和论文报告，但仍需要领域专家作出最终判断。
 
+**Systematic review and meta-analysis for medicine, ecology and biodiversity.** EasyMeta checks whether studies can be pooled, records effect sizes and flags shared controls or repeated measurements. A review can stop at a structured evidence table when the data do not support pooling.
+
+> 这三组处理共用一个对照。先标出依赖关系和缺失字段，解释哪些效应量可以比较，暂不计算合并效应。
+
+> These three treatment arms share a control. Map the dependencies, list missing fields and explain which effects are comparable before fitting a model.
+
+[评估规则 / Review criteria](easymeta/references/evidence-synthesis-core.md) · [Skill instructions](easymeta/SKILL.md)
+
 ## 一分钟开始
 
 ### 使用 Agent
