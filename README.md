@@ -9,17 +9,13 @@
 
 # EasyMeta
 
+**简体中文** · [English](./README.en.md)
+
 EasyMeta 是一个面向医学、公共卫生、生态学、环境科学和生物多样性研究的系统综述与 Meta 分析 skill。它会先冻结研究问题、estimand、纳入标准、效应量和依赖结构，再决定应该合并、转入专项模型、改做叙述综合，还是停止分析。
-
-项目强调“让 Meta 分析更易执行，但不降低方法标准”。每个关键判断都尽量保留来源、假设、版本、偏离和验证记录；同一研究内的多个效应、共享对照、重复时间点、空间或系统发育相关性不会被默认为相互独立。结果适合用于协议设计、数据提取、统计分析、方法审计和论文报告，但仍需要领域专家作出最终判断。
-
-**Systematic review and meta-analysis for medicine, ecology and biodiversity.** EasyMeta checks whether studies can be pooled, records effect sizes and flags shared controls or repeated measurements. A review can stop at a structured evidence table when the data do not support pooling.
 
 > 这三组处理共用一个对照。先标出依赖关系和缺失字段，解释哪些效应量可以比较，暂不计算合并效应。
 
-> These three treatment arms share a control. Map the dependencies, list missing fields and explain which effects are comparable before fitting a model.
-
-[评估规则 / Review criteria](easymeta/references/evidence-synthesis-core.md) · [Skill instructions](easymeta/SKILL.md)
+[一分钟开始](#一分钟开始) · [结果长什么样](#结果长什么样) · [评估规则](easymeta/references/evidence-synthesis-core.md) · [技能说明](easymeta/SKILL.md)
 
 ## 一分钟开始
 
@@ -32,6 +28,21 @@ EasyMeta 是一个面向医学、公共卫生、生态学、环境科学和生�
 https://github.com/Rimagination/easymeta
 ```
 
+仓库中的 Python 校验器和 R 分析器可以本地运行。通过 Agent 处理论文全文或未公开数据时，数据是否离开本机取决于所用 Agent、模型和连接器配置；请先确认版权、隐私、伦理与机构政策。
+
+先用一个假设情境检查分析能否继续，无需上传原始数据。
+
+```text
+用 EasyMeta 检查这个设计。三组处理共用一个对照，同一批样地在两年内各测一次。
+先画出效应之间的依赖关系，列出还需哪些字段和协方差信息，暂时不要拟合模型。
+```
+
+**核对结果**时，看是否同时标出了共享对照与重复观测。只有这些描述时，工具应先列缺失信息，不能给出合并效应。
+
+## 使用案例
+
+### 设计综述方案
+
 然后提供研究问题、协议、论文或待分析数据：
 
 ```text
@@ -39,12 +50,16 @@ https://github.com/Rimagination/easymeta
 先冻结问题、estimand、纳入标准、效应量和依赖结构；不满足合并条件时请明确停止。
 ```
 
+### 核查提取表
+
 已有提取表时，可以直接要求审计：
 
 ```text
 请用 EasyMeta 检查这份提取表的研究—报告映射、效应量方向、抽样单位、
 依赖结构和分析尺度，然后给出可执行的 R 分析与敏感性分析方案。
 ```
+
+### 审计生物多样性研究
 
 植物生态或生物多样性项目建议明确结局类型、空间尺度和数据层级：
 
@@ -95,6 +110,8 @@ EasyMeta 还会主动拒绝以下做法：
 - 不替代纳入排除、数据提取、偏倚评价、临床解释或生态解释中的人工复核。
 - 不提供个人医疗诊断或治疗建议。
 
+项目强调“让 Meta 分析更易执行，但不降低方法标准”。每个关键判断都尽量保留来源、假设、版本、偏离和验证记录；同一研究内的多个效应、共享对照、重复时间点、空间或系统发育相关性不会被默认为相互独立。结果适合用于协议设计、数据提取、统计分析、方法审计和论文报告，但仍需要领域专家作出最终判断。
+
 ## 它如何工作
 
 1. **定义问题**：明确产品类型、PICO/PECO、estimand、结局、尺度、时间范围和决策语境。
@@ -102,8 +119,6 @@ EasyMeta 还会主动拒绝以下做法：
 3. **构造效应量**：统一方向、单位和分析尺度，记录转换、独立抽样簇、抽样协方差 `V` 和真实效应结构。
 4. **分析与诊断**：路由适用模型，报告异质性、预测目标、影响点、缺失证据和敏感性分析。
 5. **评价与报告**：分层记录风险偏倚、证据确定性、综述可靠性、报告完整性、来源版本和字段 lineage。
-
-仓库中的 Python 校验器和 R 分析器可以本地运行。通过 Agent 处理论文全文或未公开数据时，数据是否离开本机取决于所用 Agent、模型和连接器配置；请先确认版权、隐私、伦理与机构政策。
 
 ## 开发者使用
 
