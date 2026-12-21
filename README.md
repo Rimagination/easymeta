@@ -218,3 +218,22 @@ EasyMeta 不是把某一本书或某一篇论文改写成提示词，而是把�
 - Shaw et al. (2025), [global genetic diversity loss](https://www.nature.com/articles/s41586-024-08458-x)
 
 对这些论文，EasyMeta 分开记录“原论文实际采用的方法”和“按当前资料进行的方法审计”，不会因为发表期刊或影响力而继承其默认设置。
+
+## 作者名片
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/Rimagination/easygee/main/assets/readme/author-card.webp"><img src="https://raw.githubusercontent.com/Rimagination/easygee/main/assets/readme/author-card.webp" width="800" alt="川柏同学的名片，含 GitHub 账号 Rimagination 和微信二维码。点击查看原图。"></a>
+</p>
+
+## Star History
+
+<p align="center">
+  <a href="https://www.star-history.com/?repos=Rimagination%2Feasymeta&amp;type=date&amp;legend=top-left">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Rimagination%2Feasymeta&amp;type=date&amp;legend=top-left&amp;theme=dark">
+      <img src="https://api.star-history.com/svg?repos=Rimagination%2Feasymeta&amp;type=date&amp;legend=top-left&amp;theme=light" width="720" alt="GitHub Star 变化曲线 · Rimagination/easymeta">
+    </picture>
+  </a>
+</p>
+
+[查看交互版 Star History](https://www.star-history.com/?repos=Rimagination%2Feasymeta&type=date&legend=top-left)
