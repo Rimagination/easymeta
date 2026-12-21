@@ -7,15 +7,23 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/LICENSE-MIT-FF6699?style=for-the-badge&amp;labelColor=555555"></a>
 </p>
 
+<div align="center">
+
 # EasyMeta
 
 [简体中文](./README.md) · **English**
 
 **Systematic review and meta-analysis for medicine, ecology and biodiversity.** EasyMeta checks whether studies can be pooled, records effect sizes and flags shared controls or repeated measurements. A review can stop at a structured evidence table when the data do not support pooling.
 
+</div>
+
 > These three treatment arms share a control. Map the dependencies, list missing fields and explain which effects are comparable before fitting a model.
 
+<div align="center">
+
 [Quick start](#quick-start) · [Outputs](#outputs) · [Review criteria](easymeta/references/evidence-synthesis-core.md) · [Skill instructions](easymeta/SKILL.md)
+
+</div>
 
 ## Quick Start
 

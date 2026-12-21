@@ -7,15 +7,23 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/LICENSE-MIT-FF6699?style=for-the-badge&amp;labelColor=555555"></a>
 </p>
 
+<div align="center">
+
 # EasyMeta
 
 **简体中文** · [English](./README.en.md)
 
 EasyMeta 是一个面向医学、公共卫生、生态学、环境科学和生物多样性研究的系统综述与 Meta 分析 skill。它会先冻结研究问题、estimand、纳入标准、效应量和依赖结构，再决定应该合并、转入专项模型、改做叙述综合，还是停止分析。
 
+</div>
+
 > 这三组处理共用一个对照。先标出依赖关系和缺失字段，解释哪些效应量可以比较，暂不计算合并效应。
 
+<div align="center">
+
 [一分钟开始](#一分钟开始) · [结果长什么样](#结果长什么样) · [评估规则](easymeta/references/evidence-synthesis-core.md) · [技能说明](easymeta/SKILL.md)
+
+</div>
 
 ## 一分钟开始
 
